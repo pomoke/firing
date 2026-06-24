@@ -1,0 +1,15 @@
+[package]
+name = "firing"
+version = "0.1.0"
+edition = "2024"
+
+[build-dependencies]
+libbpf-cargo = "0.26.2"
+
+[dependencies]
+anyhow = "1.0.102"
+argh = "0.1.19"
+libbpf-rs = "0.26.2"
+libc = "0.2.186"
+perf-event = "0.4.9"
+perf-event-open-sys = "6.0.0"
