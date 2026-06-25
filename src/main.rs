@@ -114,11 +114,11 @@ fn main() {
         .keys()
         .map(|key| {
             let value = skel.maps.pidcnt.lookup_percpu(&key, MapFlags::ANY).unwrap();
-            let pid = u32::from_le_bytes(key.try_into().unwrap());
+            let pid = u32::from_ne_bytes(key.try_into().unwrap());
             let value = value.unwrap();
             let total: u32 = value
                 .iter()
-                .map(|x| u32::from_le_bytes((x.clone()).try_into().unwrap()))
+                .map(|x| u32::from_ne_bytes((x.clone()).try_into().unwrap()))
                 .sum();
             (pid, total)
         })
