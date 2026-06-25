@@ -5,14 +5,14 @@ struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
     __type(key, u32);
     __type(value, u32);
-    __uint(max_entries, 1024);
+    __uint(max_entries, 4096);
 } pidcnt SEC(".maps");
 
 SEC("perf_event")
 int fire(struct bpf_perf_event_data *ctx)
 {
     u64 id = bpf_get_current_pid_tgid();
-    u32 pid = id;
+    u32 pid = id >> 32;
 
     u32 *cnt, one = 1;
 
