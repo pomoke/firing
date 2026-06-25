@@ -34,11 +34,16 @@ fn parse_cpus(spec: &str) -> anyhow::Result<Vec<u32>> {
     Ok(cpus)
 }
 
+fn proc_comm(pid: u32) -> Option<String> {
+    let path = format!("/proc/{}/comm", pid);
+    read_to_string(path).ok().map(|x| x.trim().to_owned())
+}
+
 fn main() {
     let args: args::Args = argh::from_env();
 
     // Create perf trigger for each cpu: linux does not allow a event with all pid and all cpu at same time.
-    let cpus = parse_cpus(&read_to_string("/sys/devices/system/cpu/possible").unwrap()).unwrap();
+    let cpus = parse_cpus(&read_to_string("/sys/devices/system/cpu/online").unwrap()).unwrap();
     let mut events = Vec::new();
 
     let freq = args.freq.unwrap_or(9) as u64;
@@ -128,12 +133,23 @@ fn main() {
     counts.sort_by(|a, b| (b.1).cmp(&a.1));
 
     for (pid, count) in counts.iter().take(kth) {
-        println!(
-            "pid {}: {} {:.2}",
-            pid,
-            count,
-            *count as f64 / (duration as f64 * freq as f64)
-        );
+        let comm = proc_comm(*pid);
+        if let Some(comm) = comm {
+            println!(
+                "{} {}: {} {:.1}",
+                pid,
+                comm,
+                count,
+                *count as f64 / (duration as f64 * freq as f64) * 100.
+            );
+        } else {
+            println!(
+                "{} : {} {:.1}",
+                pid,
+                count,
+                *count as f64 / (duration as f64 * freq as f64) * 100.
+            );
+        }
     }
 
     for (_, event) in events {
