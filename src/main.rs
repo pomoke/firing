@@ -37,11 +37,14 @@ fn parse_cpus(spec: &str) -> anyhow::Result<Vec<u32>> {
 fn main() {
     let args: args::Args = argh::from_env();
 
-    // Create perf trigger for each cpu: linux does not allow all pid and all cpu at same time.
+    // Create perf trigger for each cpu: linux does not allow a event with all pid and all cpu at same time.
     let cpus = parse_cpus(&read_to_string("/sys/devices/system/cpu/possible").unwrap()).unwrap();
     let mut events = Vec::new();
 
     let freq = args.freq.unwrap_or(9) as u64;
+    let duration = args.duration.unwrap_or(15) as u64;
+    let kth = args.topk.unwrap_or(10) as usize;
+
     for i in cpus {
         let mut attrs = perf::bindings::perf_event_attr::default();
 
@@ -78,6 +81,9 @@ fn main() {
         links.push(skel.progs.fire.attach_perf_event(*fd).unwrap());
     }
 
+
+
+    eprintln!("Sampling at {} Hz for {} s", freq, duration);
     for (_, fd) in &events {
         let ret = unsafe { perf::ioctls::ENABLE(*fd, 0) };
         if ret < 0 {
@@ -88,7 +94,6 @@ fn main() {
             return;
         }
     }
-    let duration = (args.duration.unwrap_or(15) as u64);
     // sleep for given time.
     std::thread::sleep(Duration::from_secs(duration));
 
@@ -122,7 +127,7 @@ fn main() {
 
     counts.sort_by(|a, b| (b.1).cmp(&a.1));
 
-    for (pid, count) in &counts[0..(args.topk.unwrap_or(5) as usize)] {
+    for (pid, count) in counts.iter().take(kth) {
         println!(
             "pid {}: {} {:.2}",
             pid,
