@@ -2,6 +2,7 @@
 name = "firing"
 version = "0.1.0"
 edition = "2024"
+license = "GPL-2.0-only OR MIT"
 
 [build-dependencies]
 libbpf-cargo = "0.26.2"
@@ -13,3 +14,12 @@ libbpf-rs = "0.26.2"
 libc = "0.2.186"
 perf-event = "0.4.9"
 perf-event-open-sys = "6.0.0"
+
+[profile.tiny]
+inherits = "release"
+strip = "symbols"
+opt-level = "s"
+lto = true
+codegen-units = 1
+incremental = false
+panic = "abort"
