@@ -74,7 +74,7 @@ fn main() {
         events.push((i, ret));
     }
 
-    let mut skel_builder = cpu::CpuSkelBuilder::default();
+    let skel_builder = cpu::CpuSkelBuilder::default();
     let mut open_object = MaybeUninit::uninit();
     let open_skel = skel_builder.open(&mut open_object).unwrap();
 
@@ -85,8 +85,6 @@ fn main() {
     for (_, fd) in &events {
         links.push(skel.progs.fire.attach_perf_event(*fd).unwrap());
     }
-
-
 
     eprintln!("Sampling at {} Hz for {} s", freq, duration);
     for (_, fd) in &events {
@@ -134,22 +132,13 @@ fn main() {
 
     for (pid, count) in counts.iter().take(kth) {
         let comm = proc_comm(*pid);
-        if let Some(comm) = comm {
-            println!(
-                "{} {}: {} {:.1}",
-                pid,
-                comm,
-                count,
-                *count as f64 / (duration as f64 * freq as f64) * 100.
-            );
-        } else {
-            println!(
-                "{} : {} {:.1}",
-                pid,
-                count,
-                *count as f64 / (duration as f64 * freq as f64) * 100.
-            );
-        }
+        println!(
+            "{:<8}\t{:6}\t{:5.1}\t{:}",
+            pid,
+            count,
+            *count as f64 / (duration as f64 * freq as f64) * 100.,
+            comm.as_deref().unwrap_or("?"),
+        );
     }
 
     for (_, event) in events {
