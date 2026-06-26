@@ -7,7 +7,7 @@ pub struct Args {
     #[argh(switch, short = 'n')]
     pub numeral: bool,
     /// sample rate at Hz
-    #[argh(option, short = 'c')]
+    #[argh(option, short = 'f')]
     pub freq: Option<u32>,
     /// duration in seconds
     #[argh(option, short = 't')]
