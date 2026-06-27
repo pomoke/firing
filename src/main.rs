@@ -6,7 +6,10 @@ use libbpf_rs::{
 };
 use perf_event::hooks::sys;
 use perf_event_open_sys as perf;
+
+use crate::tabular::Table;
 mod args;
+mod tabular;
 mod cpu {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bpf/cpu.skel.rs"));
 }
@@ -129,17 +132,27 @@ fn main() {
         .collect();
 
     counts.sort_by(|a, b| (b.1).cmp(&a.1));
+    let mut table = Table::new([
+        ("PID".to_owned(), 6),
+        ("Count".to_owned(), 6),
+        ("~%CPU".to_owned(), 6),
+        ("Comm".to_owned(), 10),
+    ]);
 
     for (pid, count) in counts.iter().take(kth) {
         let comm = proc_comm(*pid);
-        println!(
-            "{:<8}\t{:6}\t{:5.1}\t{:}",
-            pid,
-            count,
-            *count as f64 / (duration as f64 * freq as f64) * 100.,
-            comm.as_deref().unwrap_or("?"),
-        );
+        table.push([
+            pid.to_string(),
+            count.to_string(),
+            format!(
+                "{:.1}",
+                *count as f64 / (duration as f64 * freq as f64) * 100.
+            ),
+            comm.unwrap_or_else(|| "".to_owned()),
+        ]);
     }
+
+    print!("{}", table.format());
 
     for (_, event) in events {
         unsafe { libc::close(event) };
