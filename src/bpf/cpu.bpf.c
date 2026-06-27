@@ -4,7 +4,7 @@
 char __license[] SEC("license") = "Dual MIT/GPL";
 
 struct {
-    __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
     __type(key, u32);
     __type(value, u32);
     __uint(max_entries, 4096);
