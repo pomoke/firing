@@ -20,7 +20,8 @@ impl<const N: usize> Table<N> {
         self.rows.push(value);
     }
 
-    pub fn format(&self) -> String {
+    pub fn format(&self, cols: Option<usize>) -> String {
+        let cols = cols.unwrap_or(N);
         let alignment = self.rows.iter().fold(
             array::from_fn(|i| self.header[i].1),
             |mut align: [usize; N], x| {
@@ -37,6 +38,7 @@ impl<const N: usize> Table<N> {
             .map(|x| {
                 let line: Vec<_> = x
                     .iter()
+                    .take(cols)
                     .enumerate()
                     .map(|(i, x)| format!("{:<width$}", x, width = alignment[i]))
                     .collect();

@@ -152,7 +152,10 @@ fn main() {
         ]);
     }
 
-    print!("{}", table.format());
+    print!(
+        "{}",
+        table.format(if args.numeral { Some(3) } else { None })
+    );
 
     for (_, event) in events {
         unsafe { libc::close(event) };

@@ -3,7 +3,7 @@ use argh::FromArgs;
 #[derive(FromArgs, Clone, Debug)]
 /// A sample based top.
 pub struct Args {
-    /// do not try to resolve comm name.
+    /// do not try to resolve comm name
     #[argh(switch, short = 'n')]
     pub numeral: bool,
     /// sample rate at Hz
