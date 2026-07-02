@@ -3,7 +3,7 @@
 > The top for what's really going on.
 
 ## Caveats 
- * This is an early stage. Expect changes.
+ * `firing` is in alpha stage, expect usage changes.
  * By the nature of sampling, `firing` may leave transient or out-of-sample processes out.
 
 ## Introduction 
@@ -39,4 +39,5 @@ Default capture at 9Hz for 15s:
 sudo firing
 ```
 
-
+### Build
+Requires `clang` and `libbpf`. Put a copy of `vmlinux.h` into `src/bpf`, since `vmlinux.h` is not provided.
