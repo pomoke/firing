@@ -5,7 +5,7 @@
 ## Caveats 
  * `firing` is in alpha stage, expect usage changes.
  * By the nature of sampling, `firing` may leave transient or out-of-sample processes out.
- * For now, `firing` only resolves process comm during summarization. Exit processes may show without names.
+ * For now, `firing` only resolves process comm during summarization. Exited processes may show without names.
  * Linux only.
 
 ## Introduction 
@@ -41,5 +41,5 @@ Default capture at 9Hz for 15s:
 sudo firing
 ```
 
-### Build
+## Build
 Requires `clang` and `libbpf`. Put a copy of `vmlinux.h` into `src/bpf`, since `vmlinux.h` is not provided.
