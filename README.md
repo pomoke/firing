@@ -1,10 +1,12 @@
 # Firing
 
-> The top for what's really going on.
+> The `top` for what's really going on.
 
 ## Caveats 
  * `firing` is in alpha stage, expect usage changes.
  * By the nature of sampling, `firing` may leave transient or out-of-sample processes out.
+ * For now, `firing` only resolves process comm during summarization. Exit processes may show without names.
+ * Linux only.
 
 ## Introduction 
 `firing` is a eBPF based non-interactive process viewer
