@@ -5,6 +5,7 @@ mod util;
 
 use std::{fs::read_to_string, mem::MaybeUninit, time::Duration};
 
+use anyhow::Context;
 use libbpf_rs::{
     MapCore, MapFlags,
     skel::{OpenSkel, Skel, SkelBuilder},
@@ -30,18 +31,29 @@ fn proc_comm(pid: u32) -> Option<String> {
 fn main() -> anyhow::Result<()> {
     let args: args::Args = argh::from_env();
 
+    if args.freq.is_some() && args.period.is_some() {
+        anyhow::bail!("cannot set --freq and --period together.");
+    }
     let freq = args.freq.unwrap_or(9) as u32;
     let duration = args.duration.unwrap_or(15) as u32;
     let kth = args.topk.unwrap_or(10) as usize;
-
-    let mut metric = PerfBpf::new(&ebpf::Event::Clock, &ebpf::Trigger::Freq(freq))?;
+    let pf = args.page_fault;
+    let trigger = if let Some(period) = args.period {
+        &ebpf::Trigger::Count(period)
+    } else {
+        &ebpf::Trigger::Freq(freq)
+    };
+    let mut metric = PerfBpf::new(if pf {&ebpf::Event::Majflt} else {&ebpf::Event::Clock}, trigger).with_context(|| {
+        "Failed to open perf event. Are you root or have set `kernel.perf_event_paranoid` properly?"
+    })?;
     let mut counts = metric.run(duration)?;
+    let scale = metric.scale();
 
     counts.sort_by(|a, b| (b.1).cmp(&a.1));
     let mut table = Table::new([
         ("PID".to_owned(), 6),
-        ("Count".to_owned(), 6),
-        ("~%CPU".to_owned(), 6),
+        (if pf { "~MAJFLT" } else { "Count" }.to_owned(), 6),
+        ((if pf { "~%FLT" } else { "~%CPU" }).to_owned(), 6),
         ("Comm".to_owned(), 10),
     ]);
 
@@ -52,7 +64,11 @@ fn main() -> anyhow::Result<()> {
             count.to_string(),
             format!(
                 "{:.1}",
-                *count as f64 / (duration as f64 * freq as f64) * 100.
+                if args.period.is_some() {
+                    *count as f64 / counts.iter().map(|x| x.1).sum::<u32>() as f64 * 100.
+                } else {
+                    *count as f64 / (duration as f64 * freq as f64) * 100.
+                }
             ),
             comm.unwrap_or_else(|| "".to_owned()),
         ]);

@@ -18,6 +18,7 @@ pub enum Trigger {
 pub enum Event {
     Clock,
     Majflt,
+    Minflt,
 }
 
 impl Event {
@@ -29,7 +30,11 @@ impl Event {
             ),
             Event::Majflt => (
                 sys::bindings::PERF_TYPE_SOFTWARE,
-                sys::bindings::PERF_COUNT_SW_PAGE_FAULTS as u64,
+                sys::bindings::PERF_COUNT_SW_PAGE_FAULTS_MAJ as u64,
+            ),
+            Event::Minflt => (
+                sys::bindings::PERF_TYPE_SOFTWARE,
+                sys::bindings::PERF_COUNT_SW_PAGE_FAULTS_MIN as u64,
             ),
         }
     }
@@ -38,12 +43,17 @@ impl Event {
 #[derive(Debug)]
 pub struct PerfBpf {
     events: Vec<(u32, i32)>,
+    scale: u64,
 }
 
 impl PerfBpf {
     pub fn new(event: &Event, trigger: &Trigger) -> anyhow::Result<Self> {
+        if matches!(event, Event::Majflt) && matches!(trigger, Trigger::Freq(_)) {
+            anyhow::bail!("frequency sampling is not well supported for major page faults");
+        }
+
         // Create perf trigger for each cpu: linux does not allow a event with all pid and all cpu at same time.
-        let cpus = parse_cpus(&read_to_string("/sys/devices/system/cpu/online").unwrap()).unwrap();
+        let cpus = parse_cpus(&read_to_string("/sys/devices/system/cpu/online")?)?;
         let (perf_type, perf_config) = event.to_perf_type();
         let mut events = Vec::new();
 
@@ -77,7 +87,18 @@ impl PerfBpf {
             events.push((i, ret));
         }
 
-        Ok(Self { events })
+        let scale = match event {
+            Event::Clock => 1,
+            _ => match trigger {
+                Trigger::Count(c) => *c,
+                _ => 1,
+            },
+        };
+
+        Ok(Self {
+            events,
+            scale: scale,
+        })
     }
 }
 
@@ -85,14 +106,14 @@ impl Metric for PerfBpf {
     fn run(&mut self, duration: u32) -> anyhow::Result<Vec<(u32, u32)>> {
         let skel_builder = cpu::CpuSkelBuilder::default();
         let mut open_object = MaybeUninit::uninit();
-        let open_skel = skel_builder.open(&mut open_object).unwrap();
+        let open_skel = skel_builder.open(&mut open_object)?;
 
-        let mut skel = open_skel.load().unwrap();
-        skel.attach().unwrap();
+        let mut skel = open_skel.load()?;
+        skel.attach()?;
 
         let mut links = vec![];
         for (_, fd) in &self.events {
-            links.push(skel.progs.fire.attach_perf_event(*fd).unwrap());
+            links.push(skel.progs.fire.attach_perf_event(*fd)?);
         }
         for (_, fd) in &self.events {
             let ret = unsafe { perf::ioctls::ENABLE(*fd, 0) };
@@ -142,4 +163,7 @@ pub struct TracepointBpf {}
 
 pub trait Metric {
     fn run(&mut self, duration: u32) -> anyhow::Result<Vec<(u32, u32)>>;
+    fn scale(&self) -> u64 {
+        1
+    }
 }
