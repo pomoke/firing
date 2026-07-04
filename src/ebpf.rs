@@ -156,6 +156,10 @@ impl Metric for PerfBpf {
 
         Ok(counts)
     }
+
+    fn scale(&self) -> u64 {
+        self.scale
+    }
 }
 
 #[derive(Debug)]

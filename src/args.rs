@@ -6,9 +6,12 @@ pub struct Args {
     /// do not try to resolve comm name
     #[argh(switch, short = 'n')]
     pub numeral: bool,
-    /// count for majflt instead. subject to change.
+    /// count for majflt
+    #[argh(switch, short = 'M')]
+    pub majflt: bool,
+    /// count for minflt
     #[argh(switch, short = 'm')]
-    pub page_fault: bool,
+    pub minflt: bool,
     /// sample rate at Hz
     #[argh(option, short = 'f')]
     pub freq: Option<u32>,

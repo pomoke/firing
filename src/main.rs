@@ -37,23 +37,36 @@ fn main() -> anyhow::Result<()> {
     let freq = args.freq.unwrap_or(9) as u32;
     let duration = args.duration.unwrap_or(15) as u32;
     let kth = args.topk.unwrap_or(10) as usize;
-    let pf = args.page_fault;
+    let pf = args.majflt || args.minflt;
     let trigger = if let Some(period) = args.period {
         &ebpf::Trigger::Count(period)
     } else {
         &ebpf::Trigger::Freq(freq)
     };
-    let mut metric = PerfBpf::new(if pf {&ebpf::Event::Majflt} else {&ebpf::Event::Clock}, trigger).with_context(|| {
+    let mut metric = PerfBpf::new(if args.majflt {&ebpf::Event::Majflt} else if args.minflt {&ebpf::Event::Minflt} else {&ebpf::Event::Clock}, trigger).with_context(|| {
         "Failed to open perf event. Are you root or have set `kernel.perf_event_paranoid` properly?"
     })?;
     let mut counts = metric.run(duration)?;
-    let scale = metric.scale();
+    let scale = metric.scale() as u32;
+    counts
+        .iter_mut()
+        .for_each(|(_, count)| *count = *count * scale);
 
     counts.sort_by(|a, b| (b.1).cmp(&a.1));
     let mut table = Table::new([
         ("PID".to_owned(), 6),
-        (if pf { "~MAJFLT" } else { "Count" }.to_owned(), 6),
-        ((if pf { "~%FLT" } else { "~%CPU" }).to_owned(), 6),
+        (
+            if args.minflt {
+                "~MINFLT"
+            } else if args.majflt {
+                "~MAJFLT"
+            } else {
+                "Count"
+            }
+            .to_owned(),
+            6,
+        ),
+        ((if pf { "~MB/s" } else { "~%CPU" }).to_owned(), 6),
         ("Comm".to_owned(), 10),
     ]);
 
@@ -64,10 +77,10 @@ fn main() -> anyhow::Result<()> {
             count.to_string(),
             format!(
                 "{:.1}",
-                if args.period.is_some() {
+                if !pf {
                     *count as f64 / counts.iter().map(|x| x.1).sum::<u32>() as f64 * 100.
                 } else {
-                    *count as f64 / (duration as f64 * freq as f64) * 100.
+                    *count as f64 / 256. / duration as f64
                 }
             ),
             comm.unwrap_or_else(|| "".to_owned()),
