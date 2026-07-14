@@ -2,6 +2,7 @@ mod args;
 mod ebpf;
 mod tabular;
 mod util;
+mod tui;
 
 use std::{fs::read_to_string, mem::MaybeUninit, time::Duration};
 
@@ -15,7 +16,7 @@ use perf_event_open_sys as perf;
 
 use crate::{
     ebpf::{Metric, PerfBpf},
-    tabular::Table,
+    tabular::{Element, Table},
     util::parse_cpus,
 };
 
@@ -71,19 +72,19 @@ fn main() -> anyhow::Result<()> {
     ]);
 
     for (pid, count) in counts.iter().take(kth) {
-        let comm = proc_comm(*pid);
+        //let comm = proc_comm(*pid);
+        let pid = *pid;
         table.push([
-            pid.to_string(),
-            count.to_string(),
-            format!(
-                "{:.1}",
-                if !pf {
-                    *count as f64 / counts.iter().map(|x| x.1).sum::<u32>() as f64 * 100.
-                } else {
-                    *count as f64 / 256. / duration as f64
-                }
-            ),
-            comm.unwrap_or_else(|| "".to_owned()),
+            Element::String(pid.to_string()),
+            Element::String(count.to_string()),
+            Element::Float(if !pf {
+                *count as f64 / counts.iter().map(|x| x.1).sum::<u32>() as f64 * 100.
+            } else {
+                *count as f64 / 256. / duration as f64
+            }),
+            Element::Lazy(Box::new(move || {
+                proc_comm(pid).unwrap_or_else(|| "".to_owned())
+            })),
         ]);
     }
 
