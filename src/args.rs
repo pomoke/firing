@@ -26,5 +26,5 @@ pub struct Args {
     pub topk: Option<u32>,
     /// run as loop
     #[argh(switch, short = 'i')]
-    pub interactive: bool
+    pub interactive: bool,
 }

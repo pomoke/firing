@@ -40,11 +40,13 @@ impl Event {
     }
 }
 
+#[allow(unused)]
 #[derive(Debug)]
 pub struct PerfBpf {
     events: Vec<(u32, i32)>,
     scale: u64,
     pidcnt: Option<MapHandle>,
+    // links is not used directly, but dropping Link will disconnect event from ebpf prog.
     links: Vec<Link>,
 }
 
@@ -186,7 +188,7 @@ impl Metric for PerfBpf {
                 );
                 total
                     .checked_add(value)
-                    .ok_or_else(|| anyhow::anyhow!("BPF counter overflow"))
+                    .ok_or_else(|| anyhow::anyhow!("Total counter overflow"))
             })?;
 
             counts.push((pid, total));
