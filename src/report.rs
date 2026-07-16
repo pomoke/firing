@@ -72,6 +72,12 @@ impl TryFrom<Args> for RunConfig {
             Some(period) => Trigger::Count(period),
             None => Trigger::Freq(args.freq.unwrap_or(DEFAULT_FREQUENCY)),
         };
+        // This may be inaccurate. 
+        // TODO: use delta of percpu pid=0 count instead.
+        let cpu_events_per_second = match &trigger {
+            Trigger::Count(period) => Duration::from_secs(1).as_nanos() as f64 / *period as f64,
+            Trigger::Freq(freq) => f64::from(*freq),
+        };
 
         Ok(Self {
             duration: Duration::from_secs(args.duration.unwrap_or(DEFAULT_DURATION_SECS) as u64),
@@ -80,6 +86,7 @@ impl TryFrom<Args> for RunConfig {
                 kind,
                 topk: args.topk.unwrap_or(DEFAULT_TOPK as u32) as usize,
                 numeral: args.numeral,
+                cpu_events_per_second,
             },
             trigger,
         })
@@ -91,6 +98,7 @@ pub struct ReportOptions {
     kind: MetricKind,
     topk: usize,
     numeral: bool,
+    cpu_events_per_second: f64,
 }
 
 impl ReportOptions {
@@ -105,7 +113,6 @@ impl ReportOptions {
             .collect();
         counts.sort_unstable_by(|a, b| b.1.cmp(&a.1));
 
-        let total = counts.iter().map(|(_, count)| *count).sum::<u64>();
         let elapsed_secs = elapsed.as_secs_f64();
         let mut table = Table::new([
             ("PID".to_owned(), 6),
@@ -116,7 +123,9 @@ impl ReportOptions {
 
         for &(pid, count) in counts.iter().take(self.topk) {
             let rate = match self.kind {
-                MetricKind::Cpu if total != 0 => count as f64 / total as f64 * 100.0,
+                MetricKind::Cpu if elapsed_secs > 0.0 && self.cpu_events_per_second > 0.0 => {
+                    count as f64 / (self.cpu_events_per_second * elapsed_secs) * 100.0
+                }
                 MetricKind::Cpu => 0.0,
                 MetricKind::MajorFault | MetricKind::MinorFault if elapsed_secs > 0.0 => {
                     count as f64 / 256.0 / elapsed_secs
