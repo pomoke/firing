@@ -2,7 +2,7 @@ use std::{fs::read_to_string, mem::MaybeUninit, time::Duration};
 
 use crate::{cpu, util::parse_cpus};
 use libbpf_rs::{
-    MapCore, MapFlags,
+    Link, MapCore, MapFlags, MapHandle,
     skel::{OpenSkel, Skel, SkelBuilder},
 };
 use perf_event::hooks::sys;
@@ -44,6 +44,8 @@ impl Event {
 pub struct PerfBpf {
     events: Vec<(u32, i32)>,
     scale: u64,
+    pidcnt: Option<MapHandle>,
+    links: Vec<Link>,
 }
 
 impl PerfBpf {
@@ -95,15 +97,6 @@ impl PerfBpf {
             },
         };
 
-        Ok(Self {
-            events,
-            scale: scale,
-        })
-    }
-}
-
-impl Metric for PerfBpf {
-    fn run(&mut self, duration: u32) -> anyhow::Result<Vec<(u32, u32)>> {
         let skel_builder = cpu::CpuSkelBuilder::default();
         let mut open_object = MaybeUninit::uninit();
         let open_skel = skel_builder.open(&mut open_object)?;
@@ -112,9 +105,23 @@ impl Metric for PerfBpf {
         skel.attach()?;
 
         let mut links = vec![];
-        for (_, fd) in &self.events {
+        for (_, fd) in &events {
             links.push(skel.progs.fire.attach_perf_event(*fd)?);
         }
+
+        let pidcnt = MapHandle::try_from(&skel.maps.pidcnt)?;
+
+        Ok(Self {
+            events,
+            scale: scale,
+            pidcnt: Some(pidcnt),
+            links: links,
+        })
+    }
+}
+
+impl Metric for PerfBpf {
+    fn launch(&mut self) -> anyhow::Result<()> {
         for (_, fd) in &self.events {
             let ret = unsafe { perf::ioctls::ENABLE(*fd, 0) };
             if ret < 0 {
@@ -125,8 +132,12 @@ impl Metric for PerfBpf {
             }
         }
         // sleep for given time.
-        std::thread::sleep(Duration::from_secs(duration as u64));
+        //std::thread::sleep(Duration::from_secs(duration as u64));
 
+        Ok(())
+    }
+
+    fn stop(&mut self) -> anyhow::Result<()> {
         for (_, fd) in &self.events {
             let ret = unsafe { perf::ioctls::DISABLE(*fd, 0) };
             if ret < 0 {
@@ -136,27 +147,54 @@ impl Metric for PerfBpf {
                 );
             }
         }
+        Ok(())
+    }
 
-        let counts: Vec<_> = skel
-            .maps
+    fn run(&mut self, duration: u32) -> anyhow::Result<Vec<(u32, u32)>> {
+        self.launch()?;
+        std::thread::sleep(Duration::from_secs(duration as u64));
+        self.stop()?;
+        self.read()
+    }
+
+    fn read(&mut self) -> anyhow::Result<Vec<(u32, u32)>> {
+        let pidcnt = self
             .pidcnt
-            .keys()
-            .map(|key| {
-                let value = skel.maps.pidcnt.lookup_percpu(&key, MapFlags::ANY).unwrap();
-                let pid = u32::from_ne_bytes(key.try_into().unwrap());
-                let value = value.unwrap();
-                let total: u32 = value
-                    .iter()
-                    .map(|x| u32::from_ne_bytes((x.clone()).try_into().unwrap()))
-                    .sum();
-                (pid, total)
-            })
-            .filter(|(pid, _)| *pid != 0)
-            .collect();
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("metric has not been initialized"))?;
+        let mut counts = Vec::new();
+
+        for key in pidcnt.keys() {
+            let pid = u32::from_ne_bytes(
+                key.as_slice()
+                    .try_into()
+                    .map_err(|_| anyhow::anyhow!("invalid PID key in BPF map"))?,
+            );
+            if pid == 0 {
+                continue;
+            }
+
+            let values = pidcnt
+                .lookup_percpu(&key, MapFlags::ANY)?
+                .ok_or_else(|| anyhow::anyhow!("BPF map key disappeared while reading"))?;
+            let total = values.iter().try_fold(0_u32, |total, value| {
+                let value = u32::from_ne_bytes(
+                    value
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("invalid counter value in BPF map"))?,
+                );
+                total
+                    .checked_add(value)
+                    .ok_or_else(|| anyhow::anyhow!("BPF counter overflow"))
+            })?;
+
+            counts.push((pid, total));
+        }
 
         Ok(counts)
     }
-    
+
     fn scale(&self) -> u64 {
         self.scale
     }
@@ -167,6 +205,14 @@ pub struct TracepointBpf {}
 
 pub trait Metric {
     fn run(&mut self, duration: u32) -> anyhow::Result<Vec<(u32, u32)>>;
+
+    fn stop(&mut self) -> anyhow::Result<()>;
+
+    fn launch(&mut self) -> anyhow::Result<()>;
+
+    /// Read culumative counts, of (pid, count), without scaling
+    fn read(&mut self) -> anyhow::Result<Vec<(u32, u32)>>;
+
     fn scale(&self) -> u64 {
         1
     }

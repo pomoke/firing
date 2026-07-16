@@ -1,8 +1,8 @@
 mod args;
 mod ebpf;
 mod tabular;
-mod util;
 mod tui;
+mod util;
 
 use std::{fs::read_to_string, mem::MaybeUninit, time::Duration};
 
@@ -15,9 +15,7 @@ use perf_event::hooks::sys;
 use perf_event_open_sys as perf;
 
 use crate::{
-    ebpf::{Metric, PerfBpf},
-    tabular::{Element, Table},
-    util::parse_cpus,
+    ebpf::{Metric, PerfBpf}, tabular::{Element, Table}, tui::Tui, util::parse_cpus,
 };
 
 mod cpu {
@@ -47,6 +45,11 @@ fn main() -> anyhow::Result<()> {
     let mut metric = PerfBpf::new(if args.majflt {&ebpf::Event::Majflt} else if args.minflt {&ebpf::Event::Minflt} else {&ebpf::Event::Clock}, trigger).with_context(|| {
         "Failed to open perf event. Are you root or have set `kernel.perf_event_paranoid` properly?"
     })?;
+    if args.interactive {
+        let mut tui = Tui::new(Box::new(metric), duration);
+        tui.run(args)?;
+        return Ok(())
+    }
     let mut counts = metric.run(duration)?;
     let scale = metric.scale() as u32;
     counts

@@ -24,4 +24,7 @@ pub struct Args {
     /// show at most k processes
     #[argh(option, short = 'k')]
     pub topk: Option<u32>,
+    /// run as loop
+    #[argh(switch, short = 'i')]
+    pub interactive: bool
 }
