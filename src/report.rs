@@ -25,21 +25,6 @@ impl MetricKind {
             Self::MinorFault => Event::Minflt,
         }
     }
-
-    fn count_header(self) -> &'static str {
-        match self {
-            Self::Cpu => "Count",
-            Self::MajorFault => "~MAJFLT",
-            Self::MinorFault => "~MINFLT",
-        }
-    }
-
-    fn rate_header(self) -> &'static str {
-        match self {
-            Self::Cpu => "~%CPU",
-            Self::MajorFault | Self::MinorFault => "~MB/s",
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -72,11 +57,9 @@ impl TryFrom<Args> for RunConfig {
             Some(period) => Trigger::Count(period),
             None => Trigger::Freq(args.freq.unwrap_or(DEFAULT_FREQUENCY)),
         };
-        // This may be inaccurate. 
-        // TODO: use delta of percpu pid=0 count instead.
-        let cpu_events_per_second = match &trigger {
-            Trigger::Count(period) => Duration::from_secs(1).as_nanos() as f64 / *period as f64,
-            Trigger::Freq(freq) => f64::from(*freq),
+        let sample_frequency = match &trigger {
+            Trigger::Count(_) => None,
+            Trigger::Freq(freq) => Some(f64::from(*freq)),
         };
 
         Ok(Self {
@@ -86,7 +69,7 @@ impl TryFrom<Args> for RunConfig {
                 kind,
                 topk: args.topk.unwrap_or(DEFAULT_TOPK as u32) as usize,
                 numeral: args.numeral,
-                cpu_events_per_second,
+                sample_frequency,
             },
             trigger,
         })
@@ -98,12 +81,30 @@ pub struct ReportOptions {
     kind: MetricKind,
     topk: usize,
     numeral: bool,
-    cpu_events_per_second: f64,
+    sample_frequency: Option<f64>,
 }
 
 impl ReportOptions {
     pub fn event(&self) -> Event {
         self.kind.event()
+    }
+
+    fn count_header(&self) -> &'static str {
+        match (self.kind, self.sample_frequency) {
+            (MetricKind::Cpu, _) => "Count",
+            (MetricKind::MajorFault | MetricKind::MinorFault, Some(_)) => "Samples",
+            (MetricKind::MajorFault, None) => "~MAJFLT",
+            (MetricKind::MinorFault, None) => "~MINFLT",
+        }
+    }
+
+    fn rate_header(&self) -> &'static str {
+        match (self.kind, self.sample_frequency) {
+            (MetricKind::Cpu, Some(_)) => "~%CPU",
+            (MetricKind::Cpu, None) => "Event%",
+            (MetricKind::MajorFault | MetricKind::MinorFault, Some(_)) => "Sample%",
+            (MetricKind::MajorFault | MetricKind::MinorFault, None) => "~MB/s",
+        }
     }
 
     pub fn format(&self, counts: &[(u32, u32)], scale: u64, elapsed: Duration) -> String {
@@ -113,24 +114,32 @@ impl ReportOptions {
             .collect();
         counts.sort_unstable_by(|a, b| b.1.cmp(&a.1));
 
+        let total = counts.iter().map(|(_, count)| *count).sum::<u64>();
         let elapsed_secs = elapsed.as_secs_f64();
         let mut table = Table::new([
             ("PID".to_owned(), 6),
-            (self.kind.count_header().to_owned(), 6),
-            (self.kind.rate_header().to_owned(), 6),
+            (self.count_header().to_owned(), 6),
+            (self.rate_header().to_owned(), 6),
             ("Comm".to_owned(), 10),
         ]);
 
         for &(pid, count) in counts.iter().take(self.topk) {
-            let rate = match self.kind {
-                MetricKind::Cpu if elapsed_secs > 0.0 && self.cpu_events_per_second > 0.0 => {
-                    count as f64 / (self.cpu_events_per_second * elapsed_secs) * 100.0
+            let rate = match (self.kind, self.sample_frequency) {
+                (MetricKind::Cpu, Some(events_per_second))
+                    if elapsed_secs > 0.0 && events_per_second > 0.0 =>
+                {
+                    count as f64 / (events_per_second * elapsed_secs) * 100.0
                 }
-                MetricKind::Cpu => 0.0,
-                MetricKind::MajorFault | MetricKind::MinorFault if elapsed_secs > 0.0 => {
+                (MetricKind::Cpu, None) if total > 0 => count as f64 / total as f64 * 100.0,
+                (MetricKind::Cpu, _) => 0.0,
+                (MetricKind::MajorFault | MetricKind::MinorFault, Some(_)) if total > 0 => {
+                    count as f64 / total as f64 * 100.0
+                }
+                (MetricKind::MajorFault | MetricKind::MinorFault, Some(_)) => 0.0,
+                (MetricKind::MajorFault | MetricKind::MinorFault, None) if elapsed_secs > 0.0 => {
                     count as f64 / 256.0 / elapsed_secs
                 }
-                MetricKind::MajorFault | MetricKind::MinorFault => 0.0,
+                (MetricKind::MajorFault | MetricKind::MinorFault, None) => 0.0,
             };
 
             table.push([
