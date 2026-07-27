@@ -78,6 +78,9 @@ pub struct ProcessAggregation;
 #[derive(Debug)]
 pub struct ProcessIpAggregation;
 
+#[derive(Debug)]
+pub struct DsoAggregation;
+
 /// Defines how samples are grouped in BPF and decoded in userspace.
 pub trait Aggregation {
     type Key;

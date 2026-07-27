@@ -2,6 +2,7 @@ mod args;
 mod ebpf;
 mod report;
 mod tabular;
+mod transform;
 mod tui;
 mod util;
 
@@ -26,7 +27,7 @@ fn main() -> anyhow::Result<()> {
         PerfTarget::SystemWide,
     )
     .with_context(|| {
-            "Failed to open perf event. Are you root or have set `kernel.perf_event_paranoid` properly?"
+            "Failed to open perf event. Are you root, or have set `kernel.perf_event_paranoid` properly?"
     })?;
 
     if config.interactive {
