@@ -1,4 +1,10 @@
-use std::{fs::read_to_string, mem::MaybeUninit, time::Duration};
+use std::{
+    fs::read_to_string,
+    marker::PhantomData,
+    mem::{MaybeUninit, size_of},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    time::Duration,
+};
 
 use crate::{cpu, util::parse_cpus};
 use libbpf_rs::{
@@ -19,6 +25,133 @@ pub enum Event {
     Clock,
     Majflt,
     Minflt,
+}
+
+/// Selects where perf events are scheduled.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PerfTarget {
+    /// Monitor every task by opening one event on each online CPU.
+    #[default]
+    SystemWide,
+    /// Monitor one existing Linux task on any CPU.
+    ///
+    /// Linux interprets this value as a task ID. Monitoring every thread in a
+    /// process requires resolving and targeting those task IDs separately.
+    Task(u32),
+}
+
+impl PerfTarget {
+    fn event_locations(self) -> anyhow::Result<Vec<(i32, i32)>> {
+        match self {
+            Self::SystemWide => {
+                let cpus = parse_cpus(&read_to_string("/sys/devices/system/cpu/online")?)?;
+                cpus.into_iter()
+                    .map(|cpu| {
+                        let cpu = i32::try_from(cpu)
+                            .map_err(|_| anyhow::anyhow!("CPU ID does not fit in i32: {cpu}"))?;
+                        Ok((-1, cpu))
+                    })
+                    .collect()
+            }
+            Self::Task(task) => {
+                if task == 0 {
+                    anyhow::bail!("task ID must be greater than zero");
+                }
+                let task = i32::try_from(task)
+                    .map_err(|_| anyhow::anyhow!("task ID does not fit in i32: {task}"))?;
+                Ok(vec![(task, -1)])
+            }
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ProcessIpKey {
+    pub ip: u64,
+    pub pid: u32,
+}
+
+#[derive(Debug)]
+pub struct ProcessAggregation;
+
+#[derive(Debug)]
+pub struct ProcessIpAggregation;
+
+/// Defines how samples are grouped in BPF and decoded in userspace.
+pub trait Aggregation {
+    type Key;
+
+    fn configure(open_skel: &mut cpu::OpenCpuSkel<'_>) -> anyhow::Result<()>;
+    fn attach(skel: &mut cpu::CpuSkel<'_>, fd: i32) -> anyhow::Result<Link>;
+    fn counts_map(skel: &cpu::CpuSkel<'_>) -> anyhow::Result<MapHandle>;
+    /// Decode a map key, returning `None` for entries that should be ignored.
+    fn decode_key(bytes: &[u8]) -> anyhow::Result<Option<Self::Key>>;
+}
+
+impl Aggregation for ProcessAggregation {
+    type Key = u32;
+
+    fn configure(open_skel: &mut cpu::OpenCpuSkel<'_>) -> anyhow::Result<()> {
+        open_skel.maps.pidcnt.set_autocreate(true)?;
+        open_skel.progs.count_process.set_autoload(true);
+        Ok(())
+    }
+
+    fn attach(skel: &mut cpu::CpuSkel<'_>, fd: i32) -> anyhow::Result<Link> {
+        Ok(skel.progs.count_process.attach_perf_event(fd)?)
+    }
+
+    fn counts_map(skel: &cpu::CpuSkel<'_>) -> anyhow::Result<MapHandle> {
+        Ok(MapHandle::try_from(&skel.maps.pidcnt)?)
+    }
+
+    fn decode_key(bytes: &[u8]) -> anyhow::Result<Option<Self::Key>> {
+        let pid = u32::from_ne_bytes(
+            bytes
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid PID key in BPF map"))?,
+        );
+        Ok((pid != 0).then_some(pid))
+    }
+}
+
+impl Aggregation for ProcessIpAggregation {
+    type Key = ProcessIpKey;
+
+    fn configure(open_skel: &mut cpu::OpenCpuSkel<'_>) -> anyhow::Result<()> {
+        open_skel.maps.dsocnt.set_autocreate(true)?;
+        open_skel.progs.count_proc_ip.set_autoload(true);
+        Ok(())
+    }
+
+    fn attach(skel: &mut cpu::CpuSkel<'_>, fd: i32) -> anyhow::Result<Link> {
+        Ok(skel.progs.count_proc_ip.attach_perf_event(fd)?)
+    }
+
+    fn counts_map(skel: &cpu::CpuSkel<'_>) -> anyhow::Result<MapHandle> {
+        Ok(MapHandle::try_from(&skel.maps.dsocnt)?)
+    }
+
+    fn decode_key(bytes: &[u8]) -> anyhow::Result<Option<Self::Key>> {
+        if bytes.len() != size_of::<ProcessIpKey>() {
+            anyhow::bail!("invalid process/%IP key in BPF map");
+        }
+
+        let ip = u64::from_ne_bytes(
+            bytes[..size_of::<u64>()]
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid %IP in BPF map key"))?,
+        );
+        let pid_offset = size_of::<u64>();
+        let pid = u32::from_ne_bytes(
+            bytes[pid_offset..pid_offset + size_of::<u32>()]
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid PID in BPF map key"))?,
+        );
+
+        Ok((pid != 0).then_some(ProcessIpKey { ip, pid }))
+    }
 }
 
 impl Event {
@@ -42,26 +175,25 @@ impl Event {
 
 #[allow(unused)]
 #[derive(Debug)]
-pub struct PerfBpf {
-    events: Vec<(u32, i32)>,
+pub struct PerfBpf<A> {
+    events: Vec<OwnedFd>,
     scale: u64,
-    pidcnt: Option<MapHandle>,
+    counts: MapHandle,
     // links is not used directly, but dropping Link will disconnect event from ebpf prog.
     links: Vec<Link>,
+    aggregation: PhantomData<A>,
 }
 
-impl PerfBpf {
-    pub fn new(event: &Event, trigger: &Trigger) -> anyhow::Result<Self> {
+impl<A: Aggregation> PerfBpf<A> {
+    pub fn new(event: &Event, trigger: &Trigger, target: PerfTarget) -> anyhow::Result<Self> {
         if matches!(event, Event::Majflt) && matches!(trigger, Trigger::Freq(_)) {
             anyhow::bail!("frequency sampling is not well supported for major page faults");
         }
 
-        // Create perf trigger for each cpu: linux does not allow a event with all pid and all cpu at same time.
-        let cpus = parse_cpus(&read_to_string("/sys/devices/system/cpu/online")?)?;
         let (perf_type, perf_config) = event.to_perf_type();
         let mut events = Vec::new();
 
-        for i in cpus {
+        for (pid, cpu) in target.event_locations()? {
             let mut attrs = perf::bindings::perf_event_attr::default();
 
             attrs.size = std::mem::size_of::<perf::bindings::perf_event_attr>() as u32;
@@ -79,16 +211,16 @@ impl PerfBpf {
             }
             attrs.set_disabled(1);
 
-            let ret = unsafe { perf::perf_event_open(&mut attrs, -1, i as i32, -1, 0) };
+            let ret = unsafe { perf::perf_event_open(&mut attrs, pid, cpu, -1, 0) };
 
             if ret < 0 {
                 anyhow::bail!(
-                    "Failed to open perf event for cpu {}: {}",
-                    i,
+                    "Failed to open perf event for pid {pid}, cpu {cpu}: {}",
                     std::io::Error::last_os_error()
                 );
             }
-            events.push((i, ret));
+            // SAFETY: perf_event_open returned a new, owned file descriptor.
+            events.push(unsafe { OwnedFd::from_raw_fd(ret) });
         }
 
         let scale = match event {
@@ -101,31 +233,39 @@ impl PerfBpf {
 
         let skel_builder = cpu::CpuSkelBuilder::default();
         let mut open_object = MaybeUninit::uninit();
-        let open_skel = skel_builder.open(&mut open_object)?;
+        let mut open_skel = skel_builder.open(&mut open_object)?;
+        open_skel.maps.pidcnt.set_autocreate(false)?;
+        open_skel.maps.dsocnt.set_autocreate(false)?;
+        open_skel.progs.count_process.set_autoload(false);
+        open_skel.progs.count_proc_ip.set_autoload(false);
+        A::configure(&mut open_skel)?;
 
         let mut skel = open_skel.load()?;
         skel.attach()?;
 
         let mut links = vec![];
-        for (_, fd) in &events {
-            links.push(skel.progs.fire.attach_perf_event(*fd)?);
+        for event in &events {
+            links.push(A::attach(&mut skel, event.as_raw_fd())?);
         }
 
-        let pidcnt = MapHandle::try_from(&skel.maps.pidcnt)?;
+        let counts = A::counts_map(&skel)?;
 
         Ok(Self {
             events,
-            scale: scale,
-            pidcnt: Some(pidcnt),
-            links: links,
+            scale,
+            counts,
+            links,
+            aggregation: PhantomData,
         })
     }
 }
 
-impl Metric for PerfBpf {
+impl<A: Aggregation> Metric for PerfBpf<A> {
+    type Key = A::Key;
+
     fn launch(&mut self) -> anyhow::Result<()> {
-        for (_, fd) in &self.events {
-            let ret = unsafe { perf::ioctls::ENABLE(*fd, 0) };
+        for event in &self.events {
+            let ret = unsafe { perf::ioctls::ENABLE(event.as_raw_fd(), 0) };
             if ret < 0 {
                 anyhow::bail!(
                     "Failed to enable perf event: {}",
@@ -140,8 +280,8 @@ impl Metric for PerfBpf {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
-        for (_, fd) in &self.events {
-            let ret = unsafe { perf::ioctls::DISABLE(*fd, 0) };
+        for event in &self.events {
+            let ret = unsafe { perf::ioctls::DISABLE(event.as_raw_fd(), 0) };
             if ret < 0 {
                 anyhow::bail!(
                     "Failed to disable perf event: {}",
@@ -152,32 +292,17 @@ impl Metric for PerfBpf {
         Ok(())
     }
 
-    fn run(&mut self, duration: u32) -> anyhow::Result<Vec<(u32, u32)>> {
-        self.launch()?;
-        std::thread::sleep(Duration::from_secs(duration as u64));
-        self.stop()?;
-        self.read()
-    }
-
-    fn read(&mut self) -> anyhow::Result<Vec<(u32, u32)>> {
-        let pidcnt = self
-            .pidcnt
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("metric has not been initialized"))?;
+    fn read(&mut self) -> anyhow::Result<Vec<(Self::Key, u32)>> {
         let mut counts = Vec::new();
 
-        for key in pidcnt.keys() {
-            let pid = u32::from_ne_bytes(
-                key.as_slice()
-                    .try_into()
-                    .map_err(|_| anyhow::anyhow!("invalid PID key in BPF map"))?,
-            );
-            if pid == 0 {
+        for raw_key in self.counts.keys() {
+            let Some(key) = A::decode_key(&raw_key)? else {
                 continue;
-            }
+            };
 
-            let values = pidcnt
-                .lookup_percpu(&key, MapFlags::ANY)?
+            let values = self
+                .counts
+                .lookup_percpu(&raw_key, MapFlags::ANY)?
                 .ok_or_else(|| anyhow::anyhow!("BPF map key disappeared while reading"))?;
             let total = values.iter().try_fold(0_u32, |total, value| {
                 let value = u32::from_ne_bytes(
@@ -191,7 +316,7 @@ impl Metric for PerfBpf {
                     .ok_or_else(|| anyhow::anyhow!("Total counter overflow"))
             })?;
 
-            counts.push((pid, total));
+            counts.push((key, total));
         }
 
         Ok(counts)
@@ -206,14 +331,18 @@ impl Metric for PerfBpf {
 pub struct TracepointBpf {}
 
 pub trait Metric {
-    fn run(&mut self, duration: u32) -> anyhow::Result<Vec<(u32, u32)>>;
+    type Key;
 
     fn stop(&mut self) -> anyhow::Result<()>;
-
     fn launch(&mut self) -> anyhow::Result<()>;
-
-    /// Read culumative counts, of (pid, count), without scaling
-    fn read(&mut self) -> anyhow::Result<Vec<(u32, u32)>>;
+    /// Read cumulative, unscaled counts.
+    fn read(&mut self) -> anyhow::Result<Vec<(Self::Key, u32)>>;
+    fn run(&mut self, duration: u32) -> anyhow::Result<Vec<(Self::Key, u32)>> {
+        self.launch()?;
+        std::thread::sleep(Duration::from_secs(duration as u64));
+        self.stop()?;
+        self.read()
+    }
 
     fn scale(&self) -> u64 {
         1

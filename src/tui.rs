@@ -7,13 +7,13 @@ use std::{
 use anyhow::Result;
 
 use crate::{
-    ebpf::Metric,
+    ebpf::{Metric, PerfBpf, ProcessAggregation},
     report::{ReportOptions, snapshot_delta},
 };
 
 pub struct Tui {
     interval: Duration,
-    metric: Box<dyn Metric>,
+    metric: PerfBpf<ProcessAggregation>,
     report: ReportOptions,
 }
 
@@ -41,7 +41,11 @@ impl Tui {
         }
     }
 
-    pub fn new(metric: Box<dyn Metric>, interval: Duration, report: ReportOptions) -> Self {
+    pub fn new(
+        metric: PerfBpf<ProcessAggregation>,
+        interval: Duration,
+        report: ReportOptions,
+    ) -> Self {
         Self {
             metric,
             interval,
