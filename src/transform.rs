@@ -1,4 +1,4 @@
-use std::marker::PhantomData;
+use std::{borrow::Cow, marker::PhantomData, time::Duration};
 
 use anyhow::anyhow;
 use procfs::process::{MMapPath::Path, Process};
@@ -12,6 +12,143 @@ pub trait KeyResolver {
     fn resolve(&self, key: Self::Key) -> anyhow::Result<Self::Target>;
     fn title(&self) -> &str {
         ""
+    }
+}
+
+pub trait Scaler {
+    fn title(&self) -> &str;
+
+    /// Scale one count using context computed from the complete input set.
+    fn scale(&self, count: u64, context: &ScaleContext) -> f64;
+}
+
+/// Shared inputs for scaling one reporting interval.
+///
+/// `total_count` must be computed from the complete input set before sorting
+/// or applying a top-k limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScaleContext {
+    total_count: u64,
+    elapsed: Duration,
+}
+
+impl ScaleContext {
+    pub fn new(total_count: u64, elapsed: Duration) -> Self {
+        Self {
+            total_count,
+            elapsed,
+        }
+    }
+
+    pub fn from_counts(counts: &[u64], elapsed: Duration) -> Self {
+        let total_count = counts.iter().copied().fold(0_u64, u64::saturating_add);
+        Self::new(total_count, elapsed)
+    }
+
+    pub fn total_count(&self) -> u64 {
+        self.total_count
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TotalPercentageResolver {
+    title: Cow<'static, str>,
+}
+
+impl TotalPercentageResolver {
+    pub fn new(title: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            title: title.into(),
+        }
+    }
+}
+
+impl Scaler for TotalPercentageResolver {
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn scale(&self, count: u64, context: &ScaleContext) -> f64 {
+        if context.total_count == 0 {
+            return 0.0;
+        }
+
+        count as f64 / context.total_count as f64 * 100.0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExpectedRatePercentageResolver {
+    title: Cow<'static, str>,
+    events_per_second: f64,
+}
+
+impl ExpectedRatePercentageResolver {
+    pub fn new(
+        title: impl Into<Cow<'static, str>>,
+        events_per_second: f64,
+    ) -> anyhow::Result<Self> {
+        if !events_per_second.is_finite() || events_per_second <= 0.0 {
+            anyhow::bail!("events per second must be finite and greater than zero");
+        }
+
+        Ok(Self {
+            title: title.into(),
+            events_per_second,
+        })
+    }
+}
+
+impl Scaler for ExpectedRatePercentageResolver {
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn scale(&self, count: u64, context: &ScaleContext) -> f64 {
+        let elapsed_secs = context.elapsed.as_secs_f64();
+        if elapsed_secs == 0.0 {
+            return 0.0;
+        }
+
+        count as f64 / (self.events_per_second * elapsed_secs) * 100.0
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PerSecondRateResolver {
+    title: Cow<'static, str>,
+    events_per_unit: f64,
+}
+
+impl PerSecondRateResolver {
+    pub fn new(title: impl Into<Cow<'static, str>>, events_per_unit: f64) -> anyhow::Result<Self> {
+        if !events_per_unit.is_finite() || events_per_unit <= 0.0 {
+            anyhow::bail!("events per unit must be finite and greater than zero");
+        }
+
+        Ok(Self {
+            title: title.into(),
+            events_per_unit,
+        })
+    }
+}
+
+impl Scaler for PerSecondRateResolver {
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    fn scale(&self, count: u64, context: &ScaleContext) -> f64 {
+        let elapsed_secs = context.elapsed.as_secs_f64();
+        if elapsed_secs == 0.0 {
+            return 0.0;
+        }
+
+        count as f64 / self.events_per_unit / elapsed_secs
     }
 }
 
