@@ -7,9 +7,8 @@ use crate::ebpf::ProcessIpKey;
 
 pub trait KeyResolver {
     type Key;
-    type Target;
 
-    fn resolve(&self, key: Self::Key) -> anyhow::Result<Self::Target>;
+    fn resolve(&self, key: Self::Key) -> anyhow::Result<String>;
     fn title(&self) -> &str {
         ""
     }
@@ -38,19 +37,6 @@ impl ScaleContext {
             total_count,
             elapsed,
         }
-    }
-
-    pub fn from_counts(counts: &[u64], elapsed: Duration) -> Self {
-        let total_count = counts.iter().copied().fold(0_u64, u64::saturating_add);
-        Self::new(total_count, elapsed)
-    }
-
-    pub fn total_count(&self) -> u64 {
-        self.total_count
-    }
-
-    pub fn elapsed(&self) -> Duration {
-        self.elapsed
     }
 }
 
@@ -153,24 +139,29 @@ impl Scaler for PerSecondRateResolver {
 }
 
 #[derive(Clone, Debug)]
-pub struct IdentityResolver<T> {
-    _phantom: PhantomData<T>,
+pub struct DisplayResolver<T> {
+    title: Cow<'static, str>,
+    marker: PhantomData<T>,
 }
 
-impl<T> Default for IdentityResolver<T> {
-    fn default() -> Self {
+impl<T> DisplayResolver<T> {
+    pub const fn new(title: &'static str) -> Self {
         Self {
-            _phantom: PhantomData,
+            title: Cow::Borrowed(title),
+            marker: PhantomData,
         }
     }
 }
 
-impl<T> KeyResolver for IdentityResolver<T> {
+impl<T: ToString> KeyResolver for DisplayResolver<T> {
     type Key = T;
-    type Target = T;
 
-    fn resolve(&self, key: Self::Key) -> anyhow::Result<Self::Target> {
-        Ok(key)
+    fn resolve(&self, key: Self::Key) -> anyhow::Result<String> {
+        Ok(key.to_string())
+    }
+
+    fn title(&self) -> &str {
+        &self.title
     }
 }
 
@@ -179,9 +170,8 @@ pub struct ProcessCommResolver;
 
 impl KeyResolver for ProcessCommResolver {
     type Key = u32;
-    type Target = String;
 
-    fn resolve(&self, pid: Self::Key) -> anyhow::Result<Self::Target> {
+    fn resolve(&self, pid: Self::Key) -> anyhow::Result<String> {
         let pid = i32::try_from(pid).map_err(|_| anyhow!("PID does not fit in i32: {pid}"))?;
         Ok(Process::new(pid)?.stat()?.comm)
     }
@@ -195,9 +185,8 @@ pub struct DsoResolver;
 
 impl KeyResolver for DsoResolver {
     type Key = ProcessIpKey;
-    type Target = String;
 
-    fn resolve(&self, key: Self::Key) -> anyhow::Result<Self::Target> {
+    fn resolve(&self, key: Self::Key) -> anyhow::Result<String> {
         let pid = key.pid;
         let ip = key.ip;
         let proc = Process::new(pid as i32)?;

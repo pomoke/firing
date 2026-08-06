@@ -1,9 +1,13 @@
-use std::{collections::HashMap, fs::read_to_string, time::Duration};
+use std::{cmp::Ordering, collections::HashMap, time::Duration};
 
 use crate::{
     args::Args,
     ebpf::{Event, Trigger},
     tabular::{Element, Table},
+    transform::{
+        DisplayResolver, ExpectedRatePercentageResolver, KeyResolver, PerSecondRateResolver,
+        ProcessCommResolver, ScaleContext, Scaler, TotalPercentageResolver,
+    },
 };
 
 const DEFAULT_FREQUENCY: u32 = 9;
@@ -27,7 +31,6 @@ impl MetricKind {
     }
 }
 
-#[derive(Debug)]
 pub struct RunConfig {
     pub duration: Duration,
     pub interactive: bool,
@@ -57,101 +60,135 @@ impl TryFrom<Args> for RunConfig {
             Some(period) => Trigger::Count(period),
             None => Trigger::Freq(args.freq.unwrap_or(DEFAULT_FREQUENCY)),
         };
-        let sample_frequency = match &trigger {
-            Trigger::Count(_) => None,
-            Trigger::Freq(freq) => Some(f64::from(*freq)),
-        };
+        let topk = args.topk.unwrap_or(DEFAULT_TOPK as u32) as usize;
+        let report = ReportOptions::new(kind, &trigger, topk, args.numeral)?;
 
         Ok(Self {
             duration: Duration::from_secs(args.duration.unwrap_or(DEFAULT_DURATION_SECS) as u64),
             interactive: args.interactive,
-            report: ReportOptions {
-                kind,
-                topk: args.topk.unwrap_or(DEFAULT_TOPK as u32) as usize,
-                numeral: args.numeral,
-                sample_frequency,
-            },
+            report,
             trigger,
         })
     }
 }
 
-#[derive(Clone, Debug)]
+struct ReportRow {
+    key: u32,
+    count: u64,
+}
+
+type ProcessKeyResolver = dyn KeyResolver<Key = u32>;
+type RowSorter = fn(&ReportRow, &ReportRow) -> Ordering;
+
+static PID_RESOLVER: DisplayResolver<u32> = DisplayResolver::new("PID");
+static PROCESS_COMM_RESOLVER: ProcessCommResolver = ProcessCommResolver;
+
 pub struct ReportOptions {
     kind: MetricKind,
     topk: usize,
     numeral: bool,
-    sample_frequency: Option<f64>,
+    count_title: &'static str,
+    key_resolver: &'static ProcessKeyResolver,
+    label_resolver: &'static ProcessKeyResolver,
+    scaler: Box<dyn Scaler>,
+    sorter: RowSorter,
 }
 
 impl ReportOptions {
+    fn new(
+        kind: MetricKind,
+        trigger: &Trigger,
+        topk: usize,
+        numeral: bool,
+    ) -> anyhow::Result<Self> {
+        let (count_title, scaler): (&'static str, Box<dyn Scaler>) = match (kind, trigger) {
+            (MetricKind::Cpu, Trigger::Freq(freq)) => (
+                "Count",
+                Box::new(ExpectedRatePercentageResolver::new(
+                    "~%CPU",
+                    f64::from(*freq),
+                )?),
+            ),
+            (MetricKind::Cpu, Trigger::Count(_)) => {
+                ("Count", Box::new(TotalPercentageResolver::new("Event%")))
+            }
+            (MetricKind::MajorFault | MetricKind::MinorFault, Trigger::Freq(_)) => {
+                ("Samples", Box::new(TotalPercentageResolver::new("Sample%")))
+            }
+            (MetricKind::MajorFault, Trigger::Count(_)) => (
+                "~MAJFLT",
+                Box::new(PerSecondRateResolver::new("~MB/s", 256.0)?),
+            ),
+            (MetricKind::MinorFault, Trigger::Count(_)) => (
+                "~MINFLT",
+                Box::new(PerSecondRateResolver::new("~MB/s", 256.0)?),
+            ),
+        };
+
+        Ok(Self {
+            kind,
+            topk,
+            numeral,
+            count_title,
+            key_resolver: &PID_RESOLVER,
+            label_resolver: &PROCESS_COMM_RESOLVER,
+            scaler,
+            sorter: sort_by_count_descending,
+        })
+    }
+
     pub fn event(&self) -> Event {
         self.kind.event()
     }
 
-    fn count_header(&self) -> &'static str {
-        match (self.kind, self.sample_frequency) {
-            (MetricKind::Cpu, _) => "Count",
-            (MetricKind::MajorFault | MetricKind::MinorFault, Some(_)) => "Samples",
-            (MetricKind::MajorFault, None) => "~MAJFLT",
-            (MetricKind::MinorFault, None) => "~MINFLT",
-        }
-    }
-
-    fn rate_header(&self) -> &'static str {
-        match (self.kind, self.sample_frequency) {
-            (MetricKind::Cpu, Some(_)) => "~%CPU",
-            (MetricKind::Cpu, None) => "Event%",
-            (MetricKind::MajorFault | MetricKind::MinorFault, Some(_)) => "Sample%",
-            (MetricKind::MajorFault | MetricKind::MinorFault, None) => "~MB/s",
-        }
-    }
-
     pub fn format(&self, counts: &[(u32, u32)], scale: u64, elapsed: Duration) -> String {
-        let mut counts: Vec<_> = counts
+        let mut rows: Vec<_> = counts
             .iter()
-            .map(|(pid, count)| (*pid, u64::from(*count).saturating_mul(scale)))
+            .map(|(key, count)| ReportRow {
+                key: *key,
+                count: u64::from(*count).saturating_mul(scale),
+            })
             .collect();
-        counts.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        rows.sort_unstable_by(self.sorter);
 
-        let total = counts.iter().map(|(_, count)| *count).sum::<u64>();
-        let elapsed_secs = elapsed.as_secs_f64();
+        let total_count = rows
+            .iter()
+            .map(|row| row.count)
+            .fold(0_u64, u64::saturating_add);
+        let context = ScaleContext::new(total_count, elapsed);
         let mut table = Table::new([
-            ("PID".to_owned(), 6),
-            (self.count_header().to_owned(), 6),
-            (self.rate_header().to_owned(), 6),
-            ("Comm".to_owned(), 10),
+            (self.key_resolver.title().to_owned(), 6),
+            (self.count_title.to_owned(), 6),
+            (self.scaler.title().to_owned(), 6),
+            (self.label_resolver.title().to_owned(), 10),
         ]);
 
-        for &(pid, count) in counts.iter().take(self.topk) {
-            let rate = match (self.kind, self.sample_frequency) {
-                (MetricKind::Cpu, Some(events_per_second))
-                    if elapsed_secs > 0.0 && events_per_second > 0.0 =>
-                {
-                    count as f64 / (events_per_second * elapsed_secs) * 100.0
-                }
-                (MetricKind::Cpu, None) if total > 0 => count as f64 / total as f64 * 100.0,
-                (MetricKind::Cpu, _) => 0.0,
-                (MetricKind::MajorFault | MetricKind::MinorFault, Some(_)) if total > 0 => {
-                    count as f64 / total as f64 * 100.0
-                }
-                (MetricKind::MajorFault | MetricKind::MinorFault, Some(_)) => 0.0,
-                (MetricKind::MajorFault | MetricKind::MinorFault, None) if elapsed_secs > 0.0 => {
-                    count as f64 / 256.0 / elapsed_secs
-                }
-                (MetricKind::MajorFault | MetricKind::MinorFault, None) => 0.0,
+        for row in rows.iter().take(self.topk) {
+            let key = self.key_resolver.resolve(row.key).unwrap_or_default();
+            let label = if self.numeral {
+                String::new()
+            } else {
+                self.label_resolver.resolve(row.key).unwrap_or_default()
             };
+            let scaled = self.scaler.scale(row.count, &context);
 
             table.push([
-                Element::String(pid.to_string()),
-                Element::String(count.to_string()),
-                Element::Float(rate),
-                Element::Lazy(Box::new(move || proc_comm(pid).unwrap_or_default())),
+                Element::String(key),
+                Element::String(row.count.to_string()),
+                Element::Float(scaled),
+                Element::String(label),
             ]);
         }
 
         table.format(self.numeral.then_some(3))
     }
+}
+
+fn sort_by_count_descending(left: &ReportRow, right: &ReportRow) -> Ordering {
+    right
+        .count
+        .cmp(&left.count)
+        .then_with(|| left.key.cmp(&right.key))
 }
 
 pub fn snapshot_delta(previous: &[(u32, u32)], current: &[(u32, u32)]) -> Vec<(u32, u32)> {
@@ -167,9 +204,4 @@ pub fn snapshot_delta(previous: &[(u32, u32)], current: &[(u32, u32)]) -> Vec<(u
             (pid, count)
         })
         .collect()
-}
-
-fn proc_comm(pid: u32) -> Option<String> {
-    let path = format!("/proc/{pid}/comm");
-    read_to_string(path).ok().map(|comm| comm.trim().to_owned())
 }
